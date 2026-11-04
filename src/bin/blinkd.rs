@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use blink_timer::{
-    APP_NAME, ActivityMessage, DurationExt, IpcRequest, IpcResponse, Status,
+    APP_NAME, DurationExt, IpcRequest, IpcResponse, Status,
+    activity::{self, Activity},
     async_socket::{SocketServer, SocketStream},
     config::{Config, Timer},
     get_uptime, util,
@@ -73,13 +74,12 @@ struct Daemon {
     elapsed: Duration,
     /// Uptime at the last tick
     last_update: Duration,
-    /// Uptime at the last input
-    last_input: Duration,
     next_timer_at: Duration,
     next_timer: Option<Timer>,
     timers: Vec<TimerState>,
     is_enabled: bool,
     is_frozen: bool,
+    activity: Activity,
 }
 
 impl Daemon {
@@ -94,12 +94,12 @@ impl Daemon {
             config,
             elapsed: Duration::ZERO,
             last_update: get_uptime(),
-            last_input: get_uptime(),
             next_timer_at: Duration::MAX,
             next_timer: None,
             timers: state,
             is_enabled: true,
             is_frozen: false,
+            activity: Activity::Active,
         }
     }
 
@@ -107,8 +107,8 @@ impl Daemon {
         let mut listener = SocketServer::create(blink_timer::socket_path(), true)
             .await
             .context("failed to create socket server")?;
-        let mut activity_stream = if self.config.input_tracking.is_some() {
-            Some(SocketStream::connect(blink_timer::actived_socket_path()).await?)
+        let mut activity_rx = if let Some(input_tracking) = &self.config.input_tracking {
+            Some(activity::spawn_backend(input_tracking).await?)
         } else {
             None
         };
@@ -154,18 +154,21 @@ impl Daemon {
                         }
                     });
                 }
-                activity_msg = async {
-                    if let Some(stream) = &mut activity_stream {
-                        stream.recv::<ActivityMessage>().await
+                activity = async {
+                    if let Some(rx) = &mut activity_rx {
+                        rx.recv().await
                     } else {
                         std::future::pending().await
                     }
-                } => match activity_msg {
-                    Ok(activity) => daemon.lock().unwrap().last_input = activity.last_input,
-                    Err(e) => {
-                        log::warn!("Activity daemon disconnected: {e:?}");
+                } => match activity {
+                    Some(activity) => {
+                        let mut daemon = daemon.lock().unwrap();
+                        daemon.activity = activity;
+                    }
+                    None => {
+                        log::warn!("Input tracking backend stopped");
                         log::warn!("Disabling input tracking for this session");
-                        activity_stream = None;
+                        activity_rx = None;
                         let mut daemon = daemon.lock().unwrap();
                         daemon.config.input_tracking = None;
                         daemon.is_frozen = false;
@@ -182,7 +185,9 @@ impl Daemon {
         self.last_update = now;
 
         // A big jump in uptime (likely caused by suspend/hibernate) counts as input inactivity
-        // and resets the timer if above the configured threshold
+        // and resets the timer if above the configured threshold.
+        // The Wayland backend needs this: the compositor's idle timer does not count suspended time,
+        // so it can still report `Active` after a long suspend.
         if self
             .config
             .input_tracking
@@ -196,7 +201,7 @@ impl Daemon {
             return;
         } else if let Some(input_tracking) = &self.config.input_tracking {
             // Reset or freeze the timer based on input tracking config
-            let elapsed_since_input = now.saturating_sub(self.last_input);
+            let elapsed_since_input = self.activity.idle_for(now);
             if elapsed_since_input >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
                 log::info!(
                     "Resetting timer (input timeout {})",
