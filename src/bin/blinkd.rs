@@ -168,6 +168,7 @@ impl Daemon {
                     None => {
                         log::warn!("Input tracking backend stopped");
                         log::warn!("Disabling input tracking for this session");
+                        daemon.lock().unwrap().activity = Activity::Active;
                         activity_rx = None;
                         let mut daemon = daemon.lock().unwrap();
                         daemon.config.input_tracking = None;
