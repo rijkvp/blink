@@ -46,7 +46,6 @@ pub fn get_uptime() -> Duration {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityMessage {
-    /// The [get_uptime] at the last input.
     pub last_input: Duration,
 }
 

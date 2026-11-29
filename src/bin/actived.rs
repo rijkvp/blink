@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
 
     // Broadcast channel for distributing events to all clients
     let (broadcast_tx, _) = broadcast::channel::<Duration>(100);
-
+    // Uptime at last input
     let last_input_nanos = Arc::new(AtomicU64::new(get_uptime().as_nanos() as u64));
 
     // Start input listener
@@ -143,7 +143,7 @@ fn run_device_listener(
             last_emit = Instant::now();
 
             let uptime = get_uptime();
-            log::debug!("Input {event:?} received at uptime {}", uptime.display());
+            log::debug!("Input {event:?} received at {}", uptime.display());
 
             last_input_nanos.store(uptime.as_nanos() as u64, Ordering::Relaxed);
             let _ = broadcast_tx.send(uptime);

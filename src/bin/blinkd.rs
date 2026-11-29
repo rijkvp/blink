@@ -9,7 +9,7 @@ use clap::Parser;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -69,18 +69,17 @@ impl TimerState {
 
 struct Daemon {
     config: Config,
+    /// Elapsed time, the main timer 'clock'
     elapsed: Duration,
-    last_update: Instant,
-    /// Like `last_update`, but as uptime.
-    /// includes time spent suspended.
-    last_update_uptime: Duration,
+    /// Uptime at the last tick
+    last_update: Duration,
+    /// Uptime at the last input
+    last_input: Duration,
     next_timer_at: Duration,
     next_timer: Option<Timer>,
     timers: Vec<TimerState>,
     is_enabled: bool,
     is_frozen: bool,
-    /// Uptime at the last input.
-    last_input: Duration,
 }
 
 impl Daemon {
@@ -94,14 +93,13 @@ impl Daemon {
         Self {
             config,
             elapsed: Duration::ZERO,
-            last_update: Instant::now(),
-            last_update_uptime: get_uptime(),
+            last_update: get_uptime(),
+            last_input: get_uptime(),
             next_timer_at: Duration::MAX,
             next_timer: None,
             timers: state,
             is_enabled: true,
             is_frozen: false,
-            last_input: get_uptime(),
         }
     }
 
@@ -131,10 +129,7 @@ impl Daemon {
                 interval.tick().await; // First tick completes immediately
                 loop {
                     interval.tick().await;
-                    let now = Instant::now();
-                    let mut daemon = daemon.lock().unwrap();
-                    daemon.tick(now);
-                    drop(daemon);
+                    daemon.lock().unwrap().tick();
                 }
             }
         });
@@ -181,36 +176,32 @@ impl Daemon {
         Ok(())
     }
 
-    fn tick(&mut self, now: Instant) {
-        let delta = now.duration_since(self.last_update);
+    fn tick(&mut self) {
+        let now = get_uptime();
+        let delta = now.saturating_sub(self.last_update);
         self.last_update = now;
-        let now_uptime = get_uptime();
-        let uptime_delta = now_uptime.saturating_sub(self.last_update_uptime);
-        self.last_update_uptime = now_uptime;
 
-        // A big gap between ticks (likely a suspend) counts as input inactivity,
-        // even if input after the resume arrived before this tick.
-        // Uptime measures it, as `Instant` skips suspends and NTP can shift the wall clock.
+        // A big jump in uptime (likely caused by suspend/hibernate) counts as input inactivity
+        // and resets the timer if above the configured threshold
         if self
             .config
             .input_tracking
             .as_ref()
             .map(|i| i.reset_after)
-            .is_some_and(|timeout_reset| uptime_delta >= timeout_reset)
+            .is_some_and(|timeout_reset| delta >= timeout_reset)
+            && self.elapsed > Duration::ZERO
         {
-            if self.elapsed > Duration::ZERO {
-                log::info!(
-                    "Resetting timer ({} since the last tick, likely a suspend)",
-                    uptime_delta.display()
-                );
-                self.reset();
-                return;
-            }
+            log::info!("Resetting timer (tick delta of {})", delta.display());
+            self.reset();
+            return;
         } else if let Some(input_tracking) = &self.config.input_tracking {
             // Reset or freeze the timer based on input tracking config
-            let elapsed_since_input = now_uptime.saturating_sub(self.last_input);
+            let elapsed_since_input = now.saturating_sub(self.last_input);
             if elapsed_since_input >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
-                log::info!("Resetting timer (input timeout {elapsed_since_input:?})");
+                log::info!(
+                    "Resetting timer (input timeout {})",
+                    elapsed_since_input.display()
+                );
                 self.reset();
                 self.is_frozen = true;
                 return;
@@ -225,7 +216,8 @@ impl Daemon {
         };
 
         if !self.is_frozen && self.is_enabled {
-            self.elapsed += delta;
+            // Cap the delta to 2 times the expected delay, longer delays are likely caused by suspends
+            self.elapsed += delta.min(TICK_INTERVAL * 2);
             log::trace!(
                 "Tick {}/{}",
                 self.elapsed.display(),
