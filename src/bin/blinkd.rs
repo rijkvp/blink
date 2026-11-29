@@ -3,13 +3,13 @@ use blink_timer::{
     APP_NAME, ActivityMessage, DurationExt, IpcRequest, IpcResponse, Status,
     async_socket::{SocketServer, SocketStream},
     config::{Config, Timer},
-    get_unix_time, util,
+    get_uptime, util,
 };
 use clap::Parser;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -69,14 +69,17 @@ impl TimerState {
 
 struct Daemon {
     config: Config,
+    /// Elapsed time, the main timer 'clock'
     elapsed: Duration,
-    last_update: Instant,
+    /// Uptime at the last tick
+    last_update: Duration,
+    /// Uptime at the last input
+    last_input: Duration,
     next_timer_at: Duration,
     next_timer: Option<Timer>,
     timers: Vec<TimerState>,
     is_enabled: bool,
     is_frozen: bool,
-    last_input: u64,
 }
 
 impl Daemon {
@@ -90,13 +93,13 @@ impl Daemon {
         Self {
             config,
             elapsed: Duration::ZERO,
-            last_update: Instant::now(),
+            last_update: get_uptime(),
+            last_input: get_uptime(),
             next_timer_at: Duration::MAX,
             next_timer: None,
             timers: state,
             is_enabled: true,
             is_frozen: false,
-            last_input: get_unix_time(),
         }
     }
 
@@ -126,10 +129,7 @@ impl Daemon {
                 interval.tick().await; // First tick completes immediately
                 loop {
                     interval.tick().await;
-                    let now = Instant::now();
-                    let mut daemon = daemon.lock().unwrap();
-                    daemon.tick(now);
-                    drop(daemon);
+                    daemon.lock().unwrap().tick();
                 }
             }
         });
@@ -161,10 +161,7 @@ impl Daemon {
                         std::future::pending().await
                     }
                 } => match activity_msg {
-                    Ok(activity) => {
-                        let mut daemon = daemon.lock().unwrap();
-                        daemon.last_input = activity.last_input;
-                    }
+                    Ok(activity) => daemon.lock().unwrap().last_input = activity.last_input,
                     Err(e) => {
                         log::warn!("Activity daemon disconnected: {e:?}");
                         log::warn!("Disabling input tracking for this session");
@@ -179,30 +176,32 @@ impl Daemon {
         Ok(())
     }
 
-    fn tick(&mut self, now: Instant) {
-        let delta = now.duration_since(self.last_update);
+    fn tick(&mut self) {
+        let now = get_uptime();
+        let delta = now.saturating_sub(self.last_update);
         self.last_update = now;
 
-        // Check for big delay between ticks, likely caused when the system was suspended
-        // This also counts as input inactivity
+        // A big jump in uptime (likely caused by suspend/hibernate) counts as input inactivity
+        // and resets the timer if above the configured threshold
         if self
             .config
             .input_tracking
             .as_ref()
             .map(|i| i.reset_after)
             .is_some_and(|timeout_reset| delta >= timeout_reset)
+            && self.elapsed > Duration::ZERO
         {
-            if self.elapsed > Duration::ZERO {
-                log::info!("Resetting timer (update delta of {})", delta.display());
-                self.reset();
-                return;
-            }
+            log::info!("Resetting timer (tick delta of {})", delta.display());
+            self.reset();
+            return;
         } else if let Some(input_tracking) = &self.config.input_tracking {
             // Reset or freeze the timer based on input tracking config
-            let elapsed_since_input =
-                Duration::from_secs(blink_timer::get_unix_time() - self.last_input);
+            let elapsed_since_input = now.saturating_sub(self.last_input);
             if elapsed_since_input >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
-                log::info!("Resetting timer (input timeout {elapsed_since_input:?})");
+                log::info!(
+                    "Resetting timer (input timeout {})",
+                    elapsed_since_input.display()
+                );
                 self.reset();
                 self.is_frozen = true;
                 return;
@@ -217,7 +216,8 @@ impl Daemon {
         };
 
         if !self.is_frozen && self.is_enabled {
-            self.elapsed += delta;
+            // Cap the delta to 2 times the expected delay, longer delays are likely caused by suspends
+            self.elapsed += delta.min(TICK_INTERVAL * 2);
             log::trace!(
                 "Tick {}/{}",
                 self.elapsed.display(),
