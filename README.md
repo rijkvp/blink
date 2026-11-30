@@ -16,26 +16,7 @@ You can download the latest binaries from [GitHub releases](https://github.com/r
 
 ## Usage
 
-Run the `blinkd` daemon in the background.
-
-You probably want the program to start automatically, on Linux, you can use the following systemd user service (place it in `/.config/systemd/user`):
-
-```ini
-[Install]
-WantedBy=default.target
-
-[Service]
-Type=simple
-# change this to your install location
-ExecStart=%h/.local/bin/blinkd
-
-[Unit]
-Description=blinkd - break timer daemon
-After=default.target
-```
-
-Place this file in `~/.config/systemd/user/blinkd.service` and enable it with `systemctl --user enable blinkd --now`.
-If you use the [Wayland backend](#wayland-backend) for input tracking, use the service described there instead.
+Run the `blinkd` daemon in the background. See [Starting automatically](#starting-automatically) for how to start it at login.
 
 The daemon can be controlled with the `blinkctl` program which has the following commands:
 
@@ -48,6 +29,46 @@ Commands:
   reset   Reset all timers
   help    Print this message or the help of the given subcommand(s)
 ```
+
+### Starting automatically
+
+The simplest way is to let your compositor start `blinkd`, e.g. for niri:
+
+```kdl
+spawn-at-startup "blinkd"
+```
+
+or for Hyprland:
+
+```ini
+exec-once = blinkd
+```
+
+or for sway:
+
+```text
+exec blinkd
+```
+
+Alternatively, run it as a systemd user service that is part of the graphical session:
+
+```ini
+[Unit]
+Description=blinkd - break timer daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+# change this to your install location
+ExecStart=%h/.local/bin/blinkd
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Place this file in `~/.config/systemd/user/blinkd.service` and enable it with `systemctl --user enable blinkd --now`.
+Note: this requires a session that integrates with systemd by starting `graphical-session.target`. Check if your system supports this.
 
 ## Configuration
 
@@ -96,11 +117,16 @@ input_tracking:
   reset_after: 05:00
 ```
 
+### Wayland backend
+
+By default, `blinkd` asks the compositor directly through the [`ext-idle-notify-v1`](https://wayland.app/protocols/ext-idle-notify-v1) protocol, so no extra daemon is needed.
+The Wayland backend is part of the `wayland` cargo feature, which is enabled by default.
+This is supported by most compositors, including sway, Hyprland, niri, KWin (KDE Plasma), COSMIC and labwc, but notably not by GNOME (Mutter).
+
 ### `actived` backend
 
-The bundled `actived` daemon reads keyboard and mouse events directly from the kernel,
-so it works on any Linux system, including X11 and GNOME, where the Wayland backend is not available.
-It must run as root to read these events. You can use the following systemd service:
+As an alternative to the Wayland backend, the bundled `actived` daemon reads keyboard and mouse events directly from the kernel, so it works on any Linux system, including X11 and GNOME, where the Wayland backend is not available.
+To use it, set `backend: actived` under `input_tracking` and run `actived` as root (required to read input devices). You can use the following systemd service for this:
 
 ```ini
 [Unit]
@@ -115,55 +141,3 @@ ExecStart=/usr/local/bin/actived
 [Install]
 WantedBy=multi-user.target
 ```
-
-### Wayland backend
-
-On Wayland, `blinkd` can ask the compositor directly through the [`ext-idle-notify-v1`](https://wayland.app/protocols/ext-idle-notify-v1) protocol, so no extra daemon is needed.
-The Wayland backend is part of the `wayland` cargo feature, which is enabled by default.
-This is supported by most compositors, including sway, Hyprland, niri, KWin (KDE Plasma), COSMIC and labwc, but notably not by GNOME (Mutter).
-
-With version 2 of the protocol, only user input (e.g. keyboard and mouse input) count as activity.
-Compositors that only support version 1 also count idle inhibitors, such as video playback, as activity.
-`blinkd` logs a warning in that case.
-
-If you use this backend, `blinkd` needs `WAYLAND_DISPLAY` in its environment.
-The simplest way to get this is to let your compositor start `blinkd`, so it inherits the environment, e.g. for niri:
-
-```kdl
-spawn-at-startup "blinkd"
-```
-
-or for Hyprland:
-
-```ini
-exec-once = blinkd
-```
-
-or for sway:
-
-```text
-exec blinkd
-```
-
-Alternatively, run it as a systemd user service that is part of the graphical session:
-
-```ini
-[Unit]
-Description=blinkd - break timer daemon
-PartOf=graphical-session.target
-After=graphical-session.target
-
-[Service]
-Type=simple
-# change this to your install location
-ExecStart=%h/.local/bin/blinkd
-
-[Install]
-WantedBy=graphical-session.target
-```
-
-Systemd-integrated sessions (e.g. KDE Plasma, niri started with `niri-session`, or [uwsm](https://github.com/Vladimir-csp/uwsm))
-export `WAYLAND_DISPLAY` to systemd and start `graphical-session.target` automatically.
-Otherwise, `graphical-session.target` is never reached, so enabling the service is not enough.
-Instead, run `systemctl --user import-environment WAYLAND_DISPLAY` and then `systemctl --user start blinkd`
-from your compositor's startup config.
