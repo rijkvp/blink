@@ -6,12 +6,13 @@ jobs:
   release_build:
     name: "Release build"
     runs-on: ubuntu-latest
-
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - name: Install dependenciecs
-        run: sudo apt install --no-install-recommends -y libasound2-dev
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libasound2-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -20,10 +21,10 @@ jobs:
         run: cargo build --release
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag'
         with:
           files: |
-            ./target/release/actived
-            ./target/release/blinkctl
             ./target/release/blinkd
+            ./target/release/blinkctl
+            ./target/release/actived
