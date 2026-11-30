@@ -46,8 +46,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    let mut socket_server = SocketServer::create(blink_timer::actived_socket_path(), true)
-        .await
+    let mut socket_server = SocketServer::create(blink_timer::actived_socket_path())
         .context("Failed to create socket server")?;
     log::info!("listening for client connections");
 

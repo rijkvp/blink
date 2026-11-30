@@ -2,7 +2,7 @@
 
 [![Release](https://github.com/rijkvp/blink/actions/workflows/release.yml/badge.svg)](https://github.com/rijkvp/blink/actions/workflows/release.yml)
 
-Blink is a program that helps you to remember to take breaks (and blink your eyes) while using the computer. 
+Blink is a program that helps you to remember to take breaks (and blink your eyes) while using the computer.
 
 ## Features
 
@@ -16,29 +16,11 @@ You can download the latest binaries from [GitHub releases](https://github.com/r
 
 ## Usage
 
-Run the `blinkd` daemon in the background.
-
-You probably want the program to start automatically, on Linux, you can use the following systemd user service (place it in `/.config/systemd/user`):
-
-```ini
-[Install]
-WantedBy=default.target
-
-[Service]
-Type=simple
-# change this to your install location
-ExecStart=%h/.local/bin/blinkd
-
-[Unit]
-Description=blinkd - break timer daemon
-After=default.target
-```
-
-Place this file in `~/.config/systemd/user/blinkd.service` and enable it with `systemctl --user enable blinkd --now`.
+Run the `blinkd` daemon in the background. See [Starting automatically](#starting-automatically) for how to start it at login.
 
 The daemon can be controlled with the `blinkctl` program which has the following commands:
 
-```
+```text
 Usage: blinkctl <COMMAND>
 
 Commands:
@@ -47,6 +29,46 @@ Commands:
   reset   Reset all timers
   help    Print this message or the help of the given subcommand(s)
 ```
+
+### Starting automatically
+
+The simplest way is to let your compositor start `blinkd`, e.g. for niri:
+
+```kdl
+spawn-at-startup "blinkd"
+```
+
+or for Hyprland:
+
+```ini
+exec-once = blinkd
+```
+
+or for sway:
+
+```text
+exec blinkd
+```
+
+Alternatively, run it as a systemd user service that is part of the graphical session:
+
+```ini
+[Unit]
+Description=blinkd - break timer daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+# change this to your install location
+ExecStart=%h/.local/bin/blinkd
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Place this file in `~/.config/systemd/user/blinkd.service` and enable it with `systemctl --user enable blinkd --now`.
+Note: this requires a session that integrates with systemd by starting `graphical-session.target`. Check if your system supports this.
 
 ## Configuration
 
@@ -60,7 +82,7 @@ timers:
     title: Take a break!
     descriptions:
     - You've been at your screen for {}. Time for a short walk or a stretch!
-    timeout: 10 # seconds to display the notification (enter 0 to never expire the notification)
+    timeout: 0 # seconds to display the notification (0 never expires the notification)
 - interval: 20:00 # will notify every 20 minutes
   notification:
     title: Microbreak
@@ -68,6 +90,7 @@ timers:
     - Look away from your screen for 20 seconds.
     - Roll your shoulders and stretch your neck.
     - Stand up and change your posture.
+    timeout: 10
 startup_notification: true # show a notification at startup to indicate it is running
 ```
 
@@ -84,7 +107,26 @@ timers:
 
 ## Input tracking
 
-The optional `actived` daemon can be used on Linux to automatically reset the timers after a period of input inactivity, i.e. no keyboard or mouse input. The daemon must run as root user in order to access keyboard and mouse events. You can use the following systemd service:
+Blink can automatically pause the timers after a short period of input inactivity (i.e. no keyboard or mouse input), and reset them after a longer one.
+Input tracking can be enabled by adding the following section to `blink.yaml`:
+
+```yaml
+input_tracking:
+  backend: wayland # (the default) or 'actived'
+  pause_after: 00:30
+  reset_after: 05:00
+```
+
+### Wayland backend
+
+By default, `blinkd` asks the compositor directly through the [`ext-idle-notify-v1`](https://wayland.app/protocols/ext-idle-notify-v1) protocol, so no extra daemon is needed.
+The Wayland backend is part of the `wayland` cargo feature, which is enabled by default.
+This is supported by most compositors, including sway, Hyprland, niri, KWin (KDE Plasma), COSMIC and labwc, but notably not by GNOME (Mutter).
+
+### `actived` backend
+
+As an alternative to the Wayland backend, the bundled `actived` daemon reads keyboard and mouse events directly from the kernel, so it works on any Linux system, including X11 and GNOME, where the Wayland backend is not available.
+To use it, set `backend: actived` under `input_tracking` and run `actived` as root (required to read input devices). You can use the following systemd service for this:
 
 ```ini
 [Unit]
@@ -98,12 +140,4 @@ ExecStart=/usr/local/bin/actived
 
 [Install]
 WantedBy=multi-user.target
-```
-
-Then input tracking can be enabled by adding the following section to `blink.yaml`:
-
-```yaml
-input_tracking:
-  pause_after: 00:30
-  reset_after: 05:00
 ```

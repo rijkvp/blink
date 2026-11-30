@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use blink_timer::{
-    APP_NAME, ActivityMessage, DurationExt, IpcRequest, IpcResponse, Status,
+    APP_NAME, DurationExt, IpcRequest, IpcResponse, Status,
     async_socket::{SocketServer, SocketStream},
     config::{Config, Timer},
-    get_uptime, util,
+    get_uptime,
+    idle::{self, IdleState},
+    util,
 };
 use clap::Parser;
 use std::{
@@ -73,13 +75,14 @@ struct Daemon {
     elapsed: Duration,
     /// Uptime at the last tick
     last_update: Duration,
-    /// Uptime at the last input
-    last_input: Duration,
     next_timer_at: Duration,
     next_timer: Option<Timer>,
     timers: Vec<TimerState>,
+    /// Whether the clock is enabled (false if paused)
     is_enabled: bool,
+    /// Whether the clock is frozen due to input inactivity
     is_frozen: bool,
+    idle: IdleState,
 }
 
 impl Daemon {
@@ -94,21 +97,20 @@ impl Daemon {
             config,
             elapsed: Duration::ZERO,
             last_update: get_uptime(),
-            last_input: get_uptime(),
             next_timer_at: Duration::MAX,
             next_timer: None,
             timers: state,
             is_enabled: true,
             is_frozen: false,
+            idle: IdleState::Active,
         }
     }
 
     async fn run(self) -> Result<()> {
-        let mut listener = SocketServer::create(blink_timer::socket_path(), true)
-            .await
+        let mut listener = SocketServer::create(blink_timer::socket_path())
             .context("failed to create socket server")?;
-        let mut activity_stream = if self.config.input_tracking.is_some() {
-            Some(SocketStream::connect(blink_timer::actived_socket_path()).await?)
+        let mut idle_rx = if let Some(input_tracking) = &self.config.input_tracking {
+            Some(idle::spawn_backend(input_tracking).await?)
         } else {
             None
         };
@@ -154,18 +156,17 @@ impl Daemon {
                         }
                     });
                 }
-                activity_msg = async {
-                    if let Some(stream) = &mut activity_stream {
-                        stream.recv::<ActivityMessage>().await
+                idle = async {
+                    if let Some(rx) = &mut idle_rx {
+                        rx.recv().await
                     } else {
                         std::future::pending().await
                     }
-                } => match activity_msg {
-                    Ok(activity) => daemon.lock().unwrap().last_input = activity.last_input,
-                    Err(e) => {
-                        log::warn!("Activity daemon disconnected: {e:?}");
-                        log::warn!("Disabling input tracking for this session");
-                        activity_stream = None;
+                } => match idle {
+                    Some(idle) => daemon.lock().unwrap().idle = idle,
+                    None => {
+                        log::warn!("Input tracking backend stopped, disabling input tracking");
+                        idle_rx = None;
                         let mut daemon = daemon.lock().unwrap();
                         daemon.config.input_tracking = None;
                         daemon.is_frozen = false;
@@ -196,20 +197,20 @@ impl Daemon {
             return;
         } else if let Some(input_tracking) = &self.config.input_tracking {
             // Reset or freeze the timer based on input tracking config
-            let elapsed_since_input = now.saturating_sub(self.last_input);
-            if elapsed_since_input >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
+            let idle_duration = self.idle.idle_for(now);
+            if idle_duration >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
                 log::info!(
-                    "Resetting timer (input timeout {})",
-                    elapsed_since_input.display()
+                    "Resetting timer (idle duration {})",
+                    idle_duration.display()
                 );
                 self.reset();
                 self.is_frozen = true;
                 return;
             }
-            if !self.is_frozen && elapsed_since_input > input_tracking.pause_after {
+            if !self.is_frozen && idle_duration > input_tracking.pause_after {
                 log::trace!("Frozen");
                 self.is_frozen = true;
-            } else if self.is_frozen && elapsed_since_input < Duration::from_secs(3) {
+            } else if self.is_frozen && idle_duration < Duration::from_secs(3) {
                 log::trace!("Unfrozen");
                 self.is_frozen = false;
             }

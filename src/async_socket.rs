@@ -9,22 +9,21 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-async fn create_socket_listener(path: &Path, set_permissions: bool) -> Result<UnixListener> {
+fn create_socket_listener(path: &Path) -> Result<UnixListener> {
     if let Some(run_dir) = path.parent() {
         fs::create_dir_all(run_dir)
             .with_context(|| format!("failed to create runtime directory '{run_dir:?}'"))?;
     }
     if path.exists() {
-        log::warn!("Removing exsisting socket '{}'", path.display());
+        log::warn!("Removing existing socket '{}'", path.display());
         fs::remove_file(path).with_context(|| "failed to remove existing socket")?;
     }
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("failed to bind socket at '{path:?}'"))?;
-    if set_permissions {
-        // set Unix permissions such that all users can write to the socket
-        fs::set_permissions(path, fs::Permissions::from_mode(0o722)).unwrap();
-    }
-    log::info!("Created at socket at '{}'", path.display());
+    // set Unix permissions such that all users can write to the socket
+    fs::set_permissions(path, fs::Permissions::from_mode(0o722))
+        .with_context(|| format!("failed to set permissions on socket at '{path:?}'"))?;
+    log::info!("Created socket at '{}'", path.display());
     Ok(listener)
 }
 
@@ -41,13 +40,9 @@ pub struct SocketServer {
 }
 
 impl SocketServer {
-    pub async fn create(path: PathBuf, set_permissions: bool) -> Result<Self> {
-        let listener = create_socket_listener(&path, set_permissions).await?;
+    pub fn create(path: PathBuf) -> Result<Self> {
+        let listener = create_socket_listener(&path)?;
         Ok(Self { listener, path })
-    }
-
-    pub fn path(&self) -> &PathBuf {
-        &self.path
     }
 
     pub async fn accept_client(&mut self) -> Result<SocketStream> {
@@ -83,7 +78,7 @@ impl SocketStream {
         })
     }
 
-    pub async fn send<T: for<'a> serde::Serialize>(&mut self, msg: T) -> Result<()> {
+    pub async fn send<T: serde::Serialize>(&mut self, msg: T) -> Result<()> {
         let bytes = rmp_serde::to_vec(&msg).with_context(|| "failed to serialize message")?;
         self.stream
             .write_u32(bytes.len() as u32)
@@ -118,7 +113,7 @@ impl SocketStream {
     pub async fn send_and_recv<D, S>(&mut self, msg: S) -> Result<D>
     where
         D: for<'a> serde::Deserialize<'a>,
-        S: for<'a> serde::Serialize,
+        S: serde::Serialize,
     {
         self.send(msg).await?;
         self.recv().await
