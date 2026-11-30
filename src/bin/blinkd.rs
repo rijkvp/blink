@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use blink_timer::{
     APP_NAME, DurationExt, IpcRequest, IpcResponse, Status,
-    activity::{self, Activity},
     async_socket::{SocketServer, SocketStream},
     config::{Config, Timer},
-    get_uptime, util,
+    get_uptime,
+    idle::{self, IdleState},
+    util,
 };
 use clap::Parser;
 use std::{
@@ -77,9 +78,11 @@ struct Daemon {
     next_timer_at: Duration,
     next_timer: Option<Timer>,
     timers: Vec<TimerState>,
+    /// Whether the clock is enabled (false if paused)
     is_enabled: bool,
+    /// Whether the clock is frozen due to input inactivity
     is_frozen: bool,
-    activity: Activity,
+    idle: IdleState,
 }
 
 impl Daemon {
@@ -99,16 +102,15 @@ impl Daemon {
             timers: state,
             is_enabled: true,
             is_frozen: false,
-            activity: Activity::Active,
+            idle: IdleState::Active,
         }
     }
 
     async fn run(self) -> Result<()> {
-        let mut listener = SocketServer::create(blink_timer::socket_path(), true)
-            .await
+        let mut listener = SocketServer::create(blink_timer::socket_path())
             .context("failed to create socket server")?;
-        let mut activity_rx = if let Some(input_tracking) = &self.config.input_tracking {
-            Some(activity::spawn_backend(input_tracking).await?)
+        let mut idle_rx = if let Some(input_tracking) = &self.config.input_tracking {
+            Some(idle::spawn_backend(input_tracking).await?)
         } else {
             None
         };
@@ -154,22 +156,17 @@ impl Daemon {
                         }
                     });
                 }
-                activity = async {
-                    if let Some(rx) = &mut activity_rx {
+                idle = async {
+                    if let Some(rx) = &mut idle_rx {
                         rx.recv().await
                     } else {
                         std::future::pending().await
                     }
-                } => match activity {
-                    Some(activity) => {
-                        let mut daemon = daemon.lock().unwrap();
-                        daemon.activity = activity;
-                    }
+                } => match idle {
+                    Some(idle) => daemon.lock().unwrap().idle = idle,
                     None => {
-                        log::warn!("Input tracking backend stopped");
-                        log::warn!("Disabling input tracking for this session");
-                        daemon.lock().unwrap().activity = Activity::Active;
-                        activity_rx = None;
+                        log::warn!("Input tracking backend stopped, disabling input tracking");
+                        idle_rx = None;
                         let mut daemon = daemon.lock().unwrap();
                         daemon.config.input_tracking = None;
                         daemon.is_frozen = false;
@@ -186,9 +183,7 @@ impl Daemon {
         self.last_update = now;
 
         // A big jump in uptime (likely caused by suspend/hibernate) counts as input inactivity
-        // and resets the timer if above the configured threshold.
-        // The Wayland backend needs this: the compositor's idle timer does not count suspended time,
-        // so it can still report `Active` after a long suspend.
+        // and resets the timer if above the configured threshold
         if self
             .config
             .input_tracking
@@ -202,20 +197,20 @@ impl Daemon {
             return;
         } else if let Some(input_tracking) = &self.config.input_tracking {
             // Reset or freeze the timer based on input tracking config
-            let elapsed_since_input = self.activity.idle_for(now);
-            if elapsed_since_input >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
+            let idle_duration = self.idle.idle_for(now);
+            if idle_duration >= input_tracking.reset_after && self.elapsed > Duration::ZERO {
                 log::info!(
-                    "Resetting timer (input timeout {})",
-                    elapsed_since_input.display()
+                    "Resetting timer (idle duration {})",
+                    idle_duration.display()
                 );
                 self.reset();
                 self.is_frozen = true;
                 return;
             }
-            if !self.is_frozen && elapsed_since_input > input_tracking.pause_after {
+            if !self.is_frozen && idle_duration > input_tracking.pause_after {
                 log::trace!("Frozen");
                 self.is_frozen = true;
-            } else if self.is_frozen && elapsed_since_input < Duration::from_secs(3) {
+            } else if self.is_frozen && idle_duration < Duration::from_secs(3) {
                 log::trace!("Unfrozen");
                 self.is_frozen = false;
             }

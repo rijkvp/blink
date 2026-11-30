@@ -1,4 +1,4 @@
-use super::Activity;
+use super::IdleState;
 use crate::{config::InputTracking, get_uptime};
 use anyhow::{Context, Result};
 use std::{thread, time::Duration};
@@ -14,11 +14,11 @@ use wayland_protocols::ext::idle_notify::v1::client::{
 };
 
 struct State {
-    tx: mpsc::UnboundedSender<Activity>,
+    tx: mpsc::UnboundedSender<IdleState>,
     idle_timeout: Duration,
 }
 
-pub fn spawn(tx: mpsc::UnboundedSender<Activity>, tracking: &InputTracking) -> Result<()> {
+pub fn spawn(tx: mpsc::UnboundedSender<IdleState>, tracking: &InputTracking) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("failed to connect to the Wayland compositor (is WAYLAND_DISPLAY set?)")?;
     let (globals, mut queue) =
@@ -36,21 +36,19 @@ pub fn spawn(tx: mpsc::UnboundedSender<Activity>, tracking: &InputTracking) -> R
     // so the timeout is the smaller of the two, even if `reset_after < pause_after`.
     let idle_timeout = tracking.pause_after.min(tracking.reset_after);
     let timeout = u32::try_from(idle_timeout.as_millis()).unwrap_or(u32::MAX);
+    log::info!("Tracking input idleness via the Wayland compositor");
     if notifier.version() >= 2 {
-        log::info!("Tracking input idleness via the Wayland compositor");
         notifier.get_input_idle_notification(timeout, &seat, &qh, ());
     } else {
         log::warn!(
-            "Compositor only supports ext-idle-notify-v1 version 1: \
-             idle inhibitors (e.g. video playback) will count as activity"
+            "Compositor only supports ext-idle-notify-v1 version 1: idle inhibitors (e.g. video playback) will count as activity"
         );
         notifier.get_idle_notification(timeout, &seat, &qh, ());
     }
 
     let mut state = State { tx, idle_timeout };
     thread::spawn(move || {
-        // Only checked after the next event, so the thread may outlive the receiver until then
-        while !state.tx.is_closed() {
+        loop {
             if let Err(e) = queue.blocking_dispatch(&mut state) {
                 log::warn!("Wayland connection lost: {e}");
                 break;
@@ -69,18 +67,18 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let activity = match event {
+        let idle = match event {
             // The compositor sends this once `idle_timeout` has passed without input.
             // Use it to get the time of the last input.
             // Then we can count just like actived does.
             ext_idle_notification_v1::Event::Idled => {
-                Activity::IdleSince(get_uptime().saturating_sub(state.idle_timeout))
+                IdleState::IdleSince(get_uptime().saturating_sub(state.idle_timeout))
             }
-            ext_idle_notification_v1::Event::Resumed => Activity::Active,
+            ext_idle_notification_v1::Event::Resumed => IdleState::Active,
             _ => return,
         };
-        // A closed channel is handled by the dispatch loop
-        let _ = state.tx.send(activity);
+        // The receiver only closes when the daemon exits
+        let _ = state.tx.send(idle);
     }
 }
 

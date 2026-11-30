@@ -61,7 +61,7 @@ timers:
     title: Take a break!
     descriptions:
     - You've been at your screen for {}. Time for a short walk or a stretch!
-    timeout: 10 # seconds to display the notification (enter 0 to never expire the notification)
+    timeout: 0 # seconds to display the notification (0 never expires the notification)
 - interval: 20:00 # will notify every 20 minutes
   notification:
     title: Microbreak
@@ -69,6 +69,7 @@ timers:
     - Look away from your screen for 20 seconds.
     - Roll your shoulders and stretch your neck.
     - Stand up and change your posture.
+    timeout: 10
 startup_notification: true # show a notification at startup to indicate it is running
 ```
 
@@ -90,7 +91,7 @@ Input tracking can be enabled by adding the following section to `blink.yaml`:
 
 ```yaml
 input_tracking:
-  backend: wayland # or 'actived' (the default)
+  backend: wayland # (the default) or 'actived'
   pause_after: 00:30
   reset_after: 05:00
 ```
